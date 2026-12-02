@@ -38,19 +38,40 @@
   // is a flat var table applied to .app via a style string, so adding a theme
   // is a one-line edit and the canvas can read the same source of truth.
   type ThemeId =
+    | "lume" | "lumenight"
     | "beacon" | "tide" | "phosphor" | "blueprint"
     | "ranger" | "crimson" | "paper" | "graphite";
   type Vars = {
     bg: string; surface: string; surface2: string; line: string;
     text: string; muted: string; accent: string;
     good: string; fair: string; weak: string;
+    accent2?: string; // second gradient stop (Lume); defaults to accent
   };
   type Theme = {
-    label: string; blurb: string; group: "Signal" | "Field" | "Daylight";
+    label: string; blurb: string; group: "Lume" | "Signal" | "Field" | "Daylight";
     vars: Vars; accentRgb: string; inkRgb: string;
+    // Soft themes follow the logo: rounded corners, airy spacing, sentence-case
+    // labels and the signal-bar dial. Classic themes keep the sharp instrument look.
+    soft?: boolean;
   };
 
   const THEMES: Record<ThemeId, Theme> = {
+    // Lume: taken straight from the app icon — warm stone plate, deep slate
+    // ink, and the teal→blue sweep of its signal bars and compass needle.
+    lume: {
+      label: "Lume", blurb: "Light and airy, straight from the icon", group: "Lume", soft: true,
+      vars: { bg: "#f2f0ec", surface: "#fbfaf8", surface2: "#e7e4de", line: "rgba(29,42,54,.08)",
+        text: "#1d2a36", muted: "#6b7884", accent: "#1d78c8", accent2: "#27b8a4",
+        good: "#1d9f86", fair: "#c98f22", weak: "#d0583f" },
+      accentRgb: "29,120,200", inkRgb: "29,42,54",
+    },
+    lumenight: {
+      label: "Lume Night", blurb: "The icon's colours on a dark slate", group: "Lume", soft: true,
+      vars: { bg: "#0f1820", surface: "#16222c", surface2: "#1f2e3a", line: "rgba(255,255,255,.07)",
+        text: "#e4ecf1", muted: "#8496a4", accent: "#3a9bea", accent2: "#36d0b6",
+        good: "#3ccaa8", fair: "#e0b04e", weak: "#ec7a62" },
+      accentRgb: "58,155,234", inkRgb: "228,236,241",
+    },
     beacon: {
       label: "Beacon", blurb: "Warm lighthouse amber on deep ink", group: "Signal",
       vars: { bg: "#14161b", surface: "#1b1e25", surface2: "#232730", line: "rgba(255,255,255,.06)",
@@ -100,7 +121,7 @@
       accentRgb: "143,166,189", inkRgb: "223,227,232",
     },
   };
-  const THEME_GROUPS = ["Signal", "Field", "Daylight"] as const;
+  const THEME_GROUPS = ["Lume", "Signal", "Field", "Daylight"] as const;
   // "#e0a04a" → "224,160,74". CSS tints use rgba(var(--x-rgb), a) instead of
   // the colour-mixing function, which older Android WebViews don't support.
   const rgb = (hex: string) =>
@@ -108,15 +129,17 @@
   const themeVars = (id: ThemeId) => {
     const v = THEMES[id].vars;
     return `--bg:${v.bg};--surface:${v.surface};--surface-2:${v.surface2};--line:${v.line};` +
-      `--text:${v.text};--muted:${v.muted};--accent:${v.accent};` +
+      `--text:${v.text};--muted:${v.muted};--accent:${v.accent};--accent-2:${v.accent2 ?? v.accent};` +
       `--good:${v.good};--fair:${v.fair};--weak:${v.weak};` +
       `--text-rgb:${rgb(v.text)};--bg-rgb:${rgb(v.bg)};--accent-rgb:${rgb(v.accent)};` +
+      `--accent2-rgb:${rgb(v.accent2 ?? v.accent)};` +
       `--good-rgb:${rgb(v.good)};--weak-rgb:${rgb(v.weak)};`;
   };
 
   // ── Settings (persisted) ──────────────────────────────────────────────
   type SmoothId = "responsive" | "balanced" | "steady";
   type Settings = {
+    v?: number;             // settings schema version (2 = Lume redesign)
     theme: ThemeId;
     smoothing: SmoothId;
     // Behaviour
@@ -129,7 +152,7 @@
     showReadout: boolean;   // the "%· 184° N" line in the dial centre
   };
   const DEFAULTS: Settings = {
-    theme: "beacon", smoothing: "balanced",
+    v: 2, theme: "lume", smoothing: "balanced",
     haptics: true, buzzOnLock: true, keepAwake: false,
     showHint: true,
     showGraticule: true, showReadout: true,
@@ -153,6 +176,7 @@
   // rings / ticks / labels.
   let accentRgb = $derived(THEMES[settings.theme].accentRgb);
   let inkRgb = $derived(THEMES[settings.theme].inkRgb);
+  let soft = $derived(!!THEMES[settings.theme].soft);
 
   // How hard the on-screen heading eases toward the sensor. Lower = steadier.
   const SMOOTH: Record<SmoothId, number> = {
@@ -397,7 +421,10 @@
       const raw = localStorage.getItem("signalume.settings");
       if (raw) settings = { ...DEFAULTS, ...JSON.parse(raw) };
     } catch {}
-    if (!THEMES[settings.theme]) settings.theme = "beacon"; // migrate old ids
+    // Settings saved before the Lume redesign move onto the new default look
+    // once; after that the user's theme choice is kept as-is.
+    if ((settings.v ?? 1) < 2) settings = { ...settings, v: 2, theme: "lume" };
+    if (!THEMES[settings.theme]) settings.theme = "lume"; // migrate old ids
     try {
       const raw = localStorage.getItem("signalume.pins");
       if (raw) {
@@ -443,9 +470,112 @@
     const CARD: Record<number, string> = { 0: "N", 90: "E", 180: "S", 270: "W" };
     const MONO = "'JetBrains Mono', ui-monospace, monospace";
 
+    // ── Lume dial: echoes the app icon ──────────────────────────────────
+    // A fixed arc of signal bars (slate → blue → teal, growing taller) is the
+    // strength meter; inside it a quiet compass card rotates with the heading,
+    // and a slim needle points at the strongest direction.
+    const BARS = 46, ARC = 300; // bars over 300°, open at the bottom
+    const mix = (a: number[], b: number[], t: number) =>
+      a.map((v, i) => Math.round(v + (b[i] - v) * t)).join(",");
+    const toArr = (s: string) => s.split(",").map(Number);
+    function drawSoft() {
+      const tv = THEMES[settings.theme].vars;
+      const ink = inkRgb;
+      const a1 = toArr(rgb(tv.accent)), a2 = toArr(rgb(tv.accent2 ?? tv.accent));
+      const slate = toArr(rgb(tv.muted));
+      const RB = c - 18;   // inner radius of the bar ring
+      const RC = RB - 12;  // compass card ring
+      const RN = RC - 22;  // inner edge where the needle starts
+      ctx.clearRect(0, 0, SIZE, SIZE);
+      ctx.setLineDash([]);
+      ctx.lineCap = "round";
+
+      // Strength bars (fixed to the screen, like a gauge).
+      const lit = signalMode === "none" ? 0 : Math.round((quality / 100) * BARS);
+      for (let i = 0; i < BARS; i++) {
+        const t = i / (BARS - 1);
+        const ang = -ARC / 2 + t * ARC;
+        const len = 4 + t * 11;
+        const on = i < lit;
+        const col = t < 0.5 ? mix(slate, a1, t * 2) : mix(a1, a2, (t - 0.5) * 2);
+        ctx.strokeStyle = on ? `rgba(${col},1)` : `rgba(${ink},0.09)`;
+        ctx.lineWidth = 3.2;
+        line(posFor(ang, RB), posFor(ang, RB + len));
+      }
+
+      // Compass card: a thin ring, minor ticks and N/E/S/W.
+      ctx.lineCap = "butt";
+      ctx.strokeStyle = `rgba(${ink},0.16)`;
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(c, c, RC, 0, Math.PI * 2); ctx.stroke();
+      for (let deg = 0; deg < 360; deg += 10) {
+        const major = deg % 90 === 0;
+        ctx.strokeStyle = `rgba(${ink},${major ? 0.45 : 0.16})`;
+        ctx.lineWidth = major ? 1.4 : 1;
+        line(posFor(deg - heading, RC), posFor(deg - heading, RC - (major ? 6 : 3)));
+      }
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (const deg of [0, 90, 180, 270]) {
+        ctx.font = `600 8.5px 'Barlow', system-ui, sans-serif`;
+        ctx.fillStyle = deg === 0 ? `rgba(${accentRgb},1)` : `rgba(${ink},0.55)`;
+        const [lx, ly] = posFor(deg - heading, RC - 13);
+        ctx.fillText(CARD[deg], lx, ly);
+      }
+
+      if (settings.showGraticule) {
+        ctx.strokeStyle = `rgba(${ink},0.07)`;
+        ctx.setLineDash([1.5, 3.5]);
+        ctx.beginPath(); ctx.arc(c, c, RN - 4, 0, Math.PI * 2); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Where the phone points: a small fixed mark at the top of the card.
+      ctx.fillStyle = `rgba(${ink},0.85)`;
+      ctx.beginPath();
+      ctx.moveTo(c - 4, c - RC - 9); ctx.lineTo(c + 4, c - RC - 9); ctx.lineTo(c, c - RC - 3);
+      ctx.closePath(); ctx.fill();
+
+      // Saved spots as dots on the card.
+      for (const p of pins) {
+        const [x, y] = posFor(p.bearing - heading, RC - 9);
+        const isBest = bestPin && p.id === bestPin.id;
+        ctx.globalAlpha = isBest ? 1 : 0.55;
+        ctx.fillStyle = p.quality >= 68 ? tv.good : p.quality >= 45 ? tv.fair : tv.weak;
+        ctx.beginPath(); ctx.arc(x, y, isBest ? 3.4 : 2.2, 0, Math.PI * 2); ctx.fill();
+        if (isBest) {
+          ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      // Peak needle: a slim gradient kite between the inner edge and the card.
+      if (signalMode !== "none") {
+        const rel = bestBearing - heading;
+        const tip = posFor(rel, RC - 3);
+        const base = posFor(rel, RN - 6);
+        const mid = RN - 6 + (RC - RN + 3) * 0.38;
+        const l = posFor(rel - 3.6, mid), r = posFor(rel + 3.6, mid);
+        const g = ctx.createLinearGradient(base[0], base[1], tip[0], tip[1]);
+        g.addColorStop(0, `rgba(${a1.join(",")},0.9)`);
+        g.addColorStop(1, `rgba(${a2.join(",")},1)`);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.moveTo(tip[0], tip[1]); ctx.lineTo(l[0], l[1]);
+        ctx.lineTo(base[0], base[1]); ctx.lineTo(r[0], r[1]);
+        ctx.closePath(); ctx.fill();
+        // Soft "facing" window at the top: ±12°.
+        ctx.strokeStyle = `rgba(${a2.join(",")},0.35)`;
+        ctx.lineWidth = 3; ctx.lineCap = "round";
+        ctx.beginPath(); ctx.arc(c, c, RC, rad(-12), rad(12)); ctx.stroke();
+      }
+    }
+
     let raf = 0;
     function draw() {
       if (tab !== "find") { raf = requestAnimationFrame(draw); return; }
+      if (soft) { drawSoft(); raf = requestAnimationFrame(draw); return; }
       const ac = accentRgb;
       const ink = inkRgb;
       const tv = THEMES[settings.theme].vars;
@@ -683,14 +813,14 @@
 </script>
 
 
-<main class="app" data-theme={settings.theme} style={themeVars(settings.theme)}>
+<main class="app" class:soft data-theme={settings.theme} style={themeVars(settings.theme)}>
   <!-- ── HEADER ──────────────────────────────────────────────────────── -->
   <header class="topbar">
     <span class="brand">
-      <img class="logo" src="/logo.svg" alt="" />
+      <img class="logo" src="/logo.png" alt="" />
       <span class="brand-txt">
         <b>Signalume</b>
-        <small>Field unit · SL-01</small>
+        <small>{soft ? "Signal finder" : "Field unit · SL-01"}</small>
       </span>
     </span>
     <button class="src" class:live={usingRealSignal} class:warn={noSignal}
@@ -728,7 +858,7 @@
     <div class="dial-wrap" bind:this={dialWrap}>
       <canvas bind:this={canvas} class="dial"></canvas>
       <div class="dial-center">
-        <div class="q-cap">SIG</div>
+        <div class="q-cap">{soft ? "Signal" : "SIG"}</div>
         {#if noSignal}
           <div class="q-big none">--</div>
           <div class="q-label">No signal</div>
@@ -859,6 +989,12 @@
 
         <div class="spark-box">
           <svg class="spark" viewBox="0 0 {SPARK_W} {SPARK_H}" preserveAspectRatio="none" aria-label="Signal over the last two minutes">
+            <defs>
+              <linearGradient id="spark-grad" x1="0" x2="1" y1="0" y2="0">
+                <stop offset="0" style="stop-color: var(--accent)" />
+                <stop offset="1" style="stop-color: var(--accent-2)" />
+              </linearGradient>
+            </defs>
             {#each [25, 50, 75] as g}
               <line x1="0" x2={SPARK_W} y1={SPARK_H - (g / 100) * SPARK_H} y2={SPARK_H - (g / 100) * SPARK_H} class="grid" />
             {/each}
@@ -992,7 +1128,7 @@
       </div>
     </div>
 
-    <div class="ver"><span>Signalume</span><span>v0.1 · SL-01</span></div>
+    <div class="ver"><img src="/logo.png" alt="" /><span>Signalume</span><span>v0.1</span></div>
   </section>
 
   <!-- ── TAB BAR ─────────────────────────────────────────────────────── -->
@@ -1018,12 +1154,12 @@
 
 <!-- ── TOAST ─────────────────────────────────────────────────────────── -->
 {#if toast}
-  <div class="toast" data-theme={settings.theme} style={themeVars(settings.theme)} role="status">{toast}</div>
+  <div class="toast" class:soft data-theme={settings.theme} style={themeVars(settings.theme)} role="status">{toast}</div>
 {/if}
 
 <!-- ── ABOUT / SCAN EXPLAINER ────────────────────────────────────────── -->
 {#if aboutOpen}
-  <div class="sheet-backdrop" data-theme={settings.theme} style={themeVars(settings.theme)}
+  <div class="sheet-backdrop" class:soft data-theme={settings.theme} style={themeVars(settings.theme)}
        onclick={() => (aboutOpen = false)} role="presentation">
     <div class="sheet" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="How scanning works">
       <div class="sheet-head">
@@ -1035,8 +1171,8 @@
 
       <ol class="steps">
         <li><span>01</span><p><b>Hold the phone flat</b> and turn slowly in a full circle.</p></li>
-        <li><span>02</span><p><b>Watch the dial.</b> The wedge points toward the strongest direction measured so far; the big number is the strength where you're pointing.</p></li>
-        <li><span>03</span><p><b>Face it.</b> Turn until the wedge sits under the top mark and it reads <i>Locked on</i> — a short buzz confirms.</p></li>
+        <li><span>02</span><p><b>Watch the dial.</b> The pointer aims at the strongest direction measured so far; the big number is the strength where you're pointing.</p></li>
+        <li><span>03</span><p><b>Face it.</b> Turn until the pointer sits under the top mark and it reads <i>Locked on</i> — a short buzz confirms.</p></li>
         <li><span>04</span><p><b>Mark spots.</b> Tap <b>Mark this spot</b> in a few places; the Log tab ranks them strongest-first and stars the best — handy for placing a router or picking a seat.</p></li>
       </ol>
 
@@ -1059,7 +1195,7 @@
 <style>
   :global(html, body) {
     margin: 0;
-    background: #14161b;
+    background: #f2f0ec;
     overscroll-behavior: none;
   }
   /* Natural document scroll — the most reliable way to reach lower content on
@@ -1604,6 +1740,174 @@
   .callout > b { font-family: var(--f-head); font-size: 14px; letter-spacing: 0.14em; text-transform: uppercase; }
   .callout p { margin: 8px 0 0; font-size: 13px; color: var(--muted); line-height: 1.55; }
   .callout p b { color: var(--text); }
+
+  .ver img { display: none; }
+
+  /* ══ Lume (soft) themes ═══════════════════════════════════════════════
+     Built from the app icon: a warm stone plate, rounded like the icon, deep
+     slate ink, and the teal→blue sweep for anything "live". More air
+     everywhere: wider margins, taller rows, sentence-case labels. Hairline
+     borders instead of drop shadows keep it calm rather than glossy. */
+  .soft {
+    --r: 18px; --r-sm: 12px;
+    --edge: rgba(var(--text-rgb),0.09);
+    --grad: linear-gradient(120deg, var(--accent-2), var(--accent));
+    --on-accent: #fff;
+  }
+  .app.soft { --tabbar-h: 70px; --top-h: 68px; }
+  .soft .panel { background: var(--surface); border-color: var(--edge); border-radius: var(--r); }
+  .soft .p-head,
+  .soft .sec, .soft .telemetry small, .soft .q-label, .soft .guide-text b,
+  .soft .primary-btn, .soft .ghost-btn, .soft .empty-state > b, .soft .best-info small,
+  .soft .link, .soft .spot-sub, .soft .hero-sub, .soft .stats small, .soft .mini-l, .soft .r-label,
+  .soft .set-title, .soft .theme-group-label, .soft .theme-chip, .soft .seg-opt, .soft .danger,
+  .soft .ver, .soft .tabbar button, .soft .sheet-head > span, .soft .leg, .soft .callout > b,
+  .soft .src {
+    text-transform: none; letter-spacing: 0.01em; font-family: var(--f-ui);
+  }
+  .soft .p-head { padding: 14px 18px 12px; font-size: 13.5px; font-weight: 600; }
+
+  /* Header */
+  .soft .topbar { padding: 0 20px; border-bottom-color: transparent; background: rgba(var(--bg-rgb),0.92); }
+  .soft .logo { width: 38px; height: 38px; border-radius: 10px; }
+  .soft .brand { gap: 12px; }
+  .soft .brand-txt { gap: 5px; }
+  .soft .brand-txt b { font-family: var(--f-ui); font-size: 20px; font-weight: 600; letter-spacing: 0.005em; text-transform: none; }
+  .soft .brand-txt small { font-family: var(--f-ui); font-size: 12px; letter-spacing: 0.01em; text-transform: none; }
+  .soft .src { height: 34px; border-radius: 999px; background: var(--surface); font-size: 12.5px; padding-right: 4px; }
+  .soft .src-k { display: none; }
+  .soft .src .led { border-radius: 50%; margin-left: 12px; }
+  .soft .live .led { animation: pulse 2s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+  .soft .icon-btn { border-radius: 50%; }
+
+  /* Screens: more room to breathe */
+  .soft .screen { gap: 18px; padding: 18px 20px 28px; }
+  .soft .sec { font-size: 24px; font-weight: 600; letter-spacing: -0.005em; }
+  .soft .sec-n, .soft .sec-r { display: none; }
+  .soft .sec-t { flex: 1; }
+  .soft .sec-x { font-family: var(--f-ui); font-size: 13px; letter-spacing: 0; }
+
+  /* Find */
+  .soft .telemetry { border: none; gap: 8px; }
+  .soft .telemetry div { background: var(--surface); border: 1px solid var(--edge); border-radius: var(--r-sm); padding: 10px 14px 11px; gap: 4px; }
+  .soft .telemetry div + div { border-left: 1px solid var(--edge); }
+  .soft .telemetry small { font-size: 12px; font-weight: 500; }
+  .soft .telemetry b { font-size: 16px; }
+  .soft .dial-wrap { width: min(88vw, 400px, 46vh); width: min(88vw, 400px, 46dvh); }
+  .soft .dial-wrap::before { display: none; }
+  .soft .segs { display: none; }
+  .soft .q-cap { font-family: var(--f-ui); letter-spacing: 0.04em; padding: 0; }
+  .soft .q-big {
+    font-family: var(--f-ui); font-weight: 600; letter-spacing: -0.03em;
+    font-size: 15.5vw; font-size: 18cqw;
+  }
+  .soft .q-big.good, .soft .q-big.fair, .soft .q-big.weak { color: var(--text); }
+  .soft .q-label { font-weight: 600; padding: 0; }
+  .soft .q-head { font-family: var(--f-ui); }
+  .soft .led { border-radius: 50%; }
+  .soft .telemetry b, .soft .spot-dir, .soft .best-info b, .soft .spot-q, .soft .spark-y, .soft .spark-axis {
+    font-family: var(--f-ui); font-weight: 600;
+  }
+  .soft .spark-y, .soft .spark-axis { font-weight: 500; }
+
+  .soft .guide { border-radius: var(--r); min-height: 72px; padding: 8px; gap: 4px; align-items: center; }
+  .soft .guide-ico { width: 54px; height: 54px; border-radius: 14px; background: var(--grad); color: var(--on-accent); }
+  .soft .guide.aligned .guide-ico { background: var(--good); }
+  .soft .guide.warn .guide-ico { background: var(--weak); }
+  .soft .guide-text { padding: 4px 10px; gap: 3px; }
+  .soft .guide-text b { font-size: 18px; font-weight: 600; }
+  .soft .guide-deg { border-left: none; font-family: var(--f-ui); font-weight: 600; font-size: 17px; padding: 0 12px; }
+
+  .soft .find-actions { gap: 12px; }
+  .soft .primary-btn {
+    clip-path: none; border-radius: var(--r); min-height: 60px; padding: 0 22px;
+    background: var(--grad); color: var(--on-accent); font-size: 17px; font-weight: 600;
+  }
+  .soft .pb-r { font-family: var(--f-ui); font-size: 14px; border-left-color: rgba(255,255,255,0.35); }
+  .soft .primary-btn:disabled { background: var(--surface-2); color: var(--muted); }
+  .soft .hint { font-size: 13.5px; }
+
+  /* Log */
+  .soft .empty-state { padding: 52px 28px 44px; gap: 12px; }
+  .soft .empty-state svg { color: var(--accent); }
+  .soft .empty-state > b { font-size: 20px; font-weight: 600; }
+  .soft .ghost-btn { border-radius: 999px; font-size: 15px; font-weight: 600; padding: 12px 26px; }
+  .soft .best-row { padding: 18px 20px 20px; }
+  .soft .best-q, .soft .hero-val { font-family: var(--f-ui); font-weight: 600; letter-spacing: -0.03em; }
+  .soft .best-info small { font-size: 12.5px; }
+  .soft .link { font-size: 13.5px; font-weight: 600; }
+  .soft .list-card { overflow: hidden; }
+  .soft .spot { padding: 12px 10px 12px 0; min-height: 70px; gap: 14px; }
+  .soft .spot-rank { width: 46px; border-right: none; font-family: var(--f-ui); }
+  .soft .spot.best .spot-rank { background: none; color: var(--good); }
+  .soft .spot.best { background: rgba(var(--good-rgb),0.07); }
+  .soft .spot-sub { font-size: 12.5px; }
+  .soft .bar { border-radius: 999px; }
+  .soft .fill { border-radius: 999px; }
+  .soft .spot-del { border-radius: 50%; }
+
+  /* Signal */
+  .soft .hero-body { padding: 18px 18px 16px; }
+  .soft .hero-sub { font-weight: 600; }
+  .soft .spark-box { border-radius: var(--r-sm); overflow: hidden; border-color: var(--edge); background: rgba(var(--text-rgb),0.025); }
+  .soft .spark .line { stroke: url(#spark-grad); stroke-width: 2.2; stroke-linejoin: round; stroke-linecap: round; }
+  .soft .stats div, .soft .mini { padding: 12px 18px 14px; }
+  .soft .stats b, .soft .mini-v, .soft .r-val { font-family: var(--f-ui); font-weight: 600; }
+  .soft .rows { padding: 18px; gap: 16px; }
+  .soft .bar.ticks::after { display: none; }
+  .soft .bar.ticks .fill { background: var(--grad); }
+  .soft .note { padding: 14px 18px; }
+
+  /* Config */
+  .soft .set-group { gap: 10px; margin-top: 8px; }
+  .soft .set-title { font-size: 15px; font-weight: 600; }
+  .soft .set-title span { display: none; }
+  .soft .set-list { border-radius: var(--r); overflow: hidden; }
+  .soft .theme-group-label { font-family: var(--f-ui); font-size: 12px; letter-spacing: 0.02em; text-transform: none; margin-top: 4px; }
+  .soft .themes { gap: 8px; }
+  .soft .theme-chip { border-radius: var(--r-sm); padding: 7px 7px 9px; font-size: 13.5px; font-weight: 500; }
+  .soft .theme-chip.on { box-shadow: inset 0 0 0 1px var(--accent); }
+  .soft .sw-preview { border-radius: 7px; }
+  .soft .seg-pick { border-radius: var(--r-sm); overflow: hidden; background: var(--surface); padding: 4px; gap: 4px; }
+  .soft .seg-opt { border-radius: 9px; font-size: 14.5px; font-weight: 500; min-height: 42px; }
+  .soft .seg-opt + .seg-opt { border-left: none; }
+  .soft .seg-opt.on { background: var(--grad); color: var(--on-accent); }
+  .soft .toggle { min-height: 68px; padding: 13px 18px; }
+  .soft .sw-track { width: 48px; height: 28px; border-radius: 999px; border: none; background: rgba(var(--text-rgb),0.14); }
+  .soft .sw-track::after { display: none; }
+  .soft .sw-track.on { background: var(--grad); }
+  .soft .knob { top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; }
+  .soft .sw-track.on .knob { transform: translateX(20px); background: #fff; }
+  .soft .danger-row { gap: 8px; }
+  .soft .danger { border-radius: var(--r-sm); font-size: 14.5px; font-weight: 600; }
+  .soft .ver {
+    justify-content: center; align-items: center; gap: 8px; margin-top: 16px; padding-top: 18px;
+    border-top: 1px solid var(--edge); font-family: var(--f-ui); font-size: 12.5px;
+  }
+  .soft .ver img { display: block; width: 20px; height: 20px; border-radius: 5px; }
+
+  /* Tab bar */
+  .soft .tabbar { background: var(--surface); border-top-color: var(--edge); padding-top: 6px; }
+  .soft .tabbar button { font-size: 12px; font-weight: 500; gap: 3px; }
+  .soft .tabbar button + button { border-left: none; }
+  .soft .tabbar button.on { background: none; }
+  .soft .tabbar button.on::before { display: none; }
+  .soft .tabbar svg { width: 44px; height: 28px; padding: 3px 11px; box-sizing: border-box; border-radius: 999px; stroke-linecap: round; stroke-linejoin: round; transition: background 0.2s; }
+  .soft .tabbar button.on svg { background: rgba(var(--accent-rgb),0.13); }
+  .soft .badge { border-radius: 999px; padding: 0 5px; background: var(--grad); color: var(--on-accent); }
+
+  /* Toast + manual sheet */
+  .toast.soft { border-radius: 14px; border-left: 1px solid var(--edge); font-family: var(--f-ui); font-size: 14px; letter-spacing: 0; background: var(--text); color: var(--bg); border: none; }
+  .sheet-backdrop.soft { background: rgba(15,24,32,0.4); }
+  .soft .sheet { border-top: none; border-radius: 24px 24px 0 0; padding: 20px 22px calc(28px + env(safe-area-inset-bottom)); gap: 18px; }
+  .soft .sheet-head { border-bottom-color: var(--edge); }
+  .soft .sheet-head > span { font-size: 21px; font-weight: 600; }
+  .soft .sheet-head small { font-family: var(--f-ui); font-size: 12px; letter-spacing: 0.02em; }
+  .soft .steps li > span { font-family: var(--f-ui); font-weight: 600; }
+  .soft .dotc { border-radius: 50%; }
+  .soft .callout { border-radius: var(--r-sm); border-left: 1px solid var(--edge); }
+  .soft svg { stroke-linecap: round; stroke-linejoin: round; }
 
   /* ── Per-theme character ── */
   /* Blueprint: drafting grid behind everything, dashed panel rules. */
